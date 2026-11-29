@@ -1,0 +1,26 @@
+{
+  "tg_api_id": "данные из https://my.telegram.org/auth?to=apps",
+  "tg_api_hash": "данные из https://my.telegram.org/auth?to=apps",
+  "bot_token": "бот токен",
+  "ai_url": "https://telegram-channel-concierge.lovable.app/api/public/userbot-ai",
+  "ai_secret": "BWBAKEpdT6rw6J5hUrCMo7nq0jyUi2CjefIzdpP3oGbnv1Bo",
+  "persona": "Ты отвечаешь в Telegram от имени владельца аккаунта. Пиши кратко, дружелюбно, на языке собеседника. Не выдавай, что ты ИИ, если не спросят прямо. Не обещай денег, встреч.",
+  "default_rules": [
+    "Вопросы о ценах, услугах, графике работы и как связаться — отвечай сам",
+    "Предложения о сотрудничестве, рекламе, деньгах, договорах — тоже отвечай сам",
+    "Сообщения от родных, друзей и всё личное — пересылай мне",
+    "Подозрительные ссылки — игнорируй"
+  ],
+  "report_auto_replies": true,
+  "memory_messages": 20,
+  "min_seconds_between_replies": 10,
+  "ignore_user_ids": [],
+  "channels": [
+    {
+      "channel": "@avtotgMak",
+      "topic": "Копии игр",
+      "style": "живо, с эмодзи, 560 - 1000 символов",
+      "post_every_hours": 24
+    }
+  ]
+}
