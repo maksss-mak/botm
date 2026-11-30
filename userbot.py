@@ -29,6 +29,7 @@ STRING_SESSION = os.environ.get("TG_STRING_SESSION")
 BOT_TOKEN = os.environ.get("CONTROL_BOT_TOKEN")
 OWNER_ID_STR = os.environ.get("MY_TELEGRAM_ID")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
+ADMIN_SECRET = os.environ.get("ADMIN_SECRET", "")
 PORT = int(os.environ.get("PORT", "10000"))
 
 PROFILE_TAG = "@MmakK15"
@@ -143,135 +144,156 @@ async def ask_gemini(prompt_text: str, user_id: int = None, custom_instruction: 
     
     models = ["gemini-2.0-flash", "gemini-1.5-flash", "gemini-flash-latest"]
     
-    u_rules = get_user_rules(user_id) if user_id else []
-    rules_text = ""
-    if u_rules:
-        rules_text = "\n\nПравила общения от пользователя:\n" + "\n".join(f"- {r}" for r in u_rules)
-    
-    final_prompt = prompt_text
+    full_instruction = (
+        "Ты — персональный умный ассистент владельца этого Telegram-аккаунта. "
+        "Отвечай на входящее сообщение дружелюбно, естественно, от первого лица, кратко и по делу. "
+        "Не говори, что ты робот или бот, общайся как живой собеседник."
+    )
     if custom_instruction:
-        final_prompt = f"{custom_instruction}\n\nТекст пользователя:\n{prompt_text}"
-    elif rules_text:
-        final_prompt = f"Ответь на следующее входящее сообщение, соблюдая эти правила:{rules_text}\n\nСообщение:\n{prompt_text}"
-
-    for model in models:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_KEY}"
-        payload = {
-            "contents": [{
-                "parts": [{"text": final_prompt}]
-            }]
+        full_instruction = custom_instruction
+    elif user_id:
+        u_rules = get_user_rules(user_id)
+        if u_rules:
+            full_instruction += "\n\nПравила владельца:\n" + "\n".join(f"- {r}" for r in u_rules)
+    
+    combined_prompt = f"{full_instruction}\n\nСообщение собеседника: {prompt_text}\nОтвет:"
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"text": combined_prompt}
+                ]
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.7,
+            "maxOutputTokens": 300
         }
-        try:
-            async with ClientSession() as session:
-                async with session.post(url, json=payload, timeout=20) as resp:
+    }
+
+    async with ClientSession() as session:
+        for model in models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_KEY}"
+            try:
+                async with session.post(url, json=payload, timeout=12) as resp:
                     if resp.status == 200:
                         data = await resp.json()
                         candidates = data.get("candidates", [])
                         if candidates:
                             parts = candidates[0].get("content", {}).get("parts", [])
-                            if parts:
-                                return parts[0].get("text", "").strip()
+                            if parts and "text" in parts[0]:
+                                text = parts[0]["text"].strip()
+                                if text:
+                                    return text
                     else:
-                        logger.warning(f"Ошибка Gemini ({model}): HTTP {resp.status}")
-        except Exception as e:
-            logger.warning(f"Ошибка запроса к {model}: {e}")
-
+                        err_body = await resp.text()
+                        logger.warning(f"Ошибка {resp.status} модели {model}: {err_body[:150]}")
+            except Exception as e:
+                logger.warning(f"Исключение при запросе к {model}: {e}")
+                
     return "Привет! Сообщение увидел, чуть позже отвечу подробнее."
 
-bot_client = TelegramClient("bot_session", API_ID, API_HASH)
+# Инициализация бота-пульта
+bot_client = TelegramClient(StringSession(), API_ID, API_HASH)
+
+# Клиенты авторизованных пользователей: {user_id: TelegramClient}
 active_user_clients = {}
+
+# Временные состояния авторизации в процессе: {user_id: {"phone": ..., "phone_code_hash": ..., "step": ...}}
 auth_states = {}
 
-async def start_user_client(user_id: int, session_str: str):
-    """Запускает персонального юзербота для конкретного пользователя"""
-    if user_id in active_user_clients:
-        try:
-            await active_user_clients[user_id].disconnect()
-        except Exception:
-            pass
+def is_user_authorized(uid: int) -> bool:
+    return str(uid) in client_sessions
 
-    u_client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
+def is_owner_actual(uid: int) -> bool:
+    return uid == OWNER_ID and (uid not in test_client_mode)
+
+async def start_user_client(uid: int, session_str: str):
+    """Запуск отдельного слушателя Telethon для личного аккаунта пользователя"""
+    if uid in active_user_clients:
+        return active_user_clients[uid]
+    
     try:
-        await u_client.start()
-        active_user_clients[user_id] = u_client
-        logger.info(f"Юзербот для пользователя {user_id} успешно запущен!")
-
+        u_client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
+        await u_client.connect()
+        if not await u_client.is_user_authorized():
+            logger.warning(f"Сессия пользователя {uid} недействительна!")
+            return None
+        
+        # Регистрация слушателя личных сообщений
         @u_client.on(events.NewMessage(incoming=True))
         async def incoming_handler(event):
             if not event.is_private:
                 return
-            sender = await event.get_sender()
-            if getattr(sender, "bot", False) or event.sender_id == user_id:
-                return
             
-            # Проверяем переключатель автоответа
-            if not is_autorespond_enabled(user_id):
-                return
-            
-            # Проверяем подписку владельца аккаунта
-            is_active, _ = check_or_create_sub(user_id)
+            # Проверка срока подписки
+            is_active, _ = check_or_create_sub(uid)
             if not is_active:
                 return
             
-            # Проверка персонального игнор-листа
-            u_ignore = get_user_ignore(user_id)
-            sid_str = str(event.sender_id)
-            s_username = f"@{sender.username.lower()}" if getattr(sender, "username", None) else ""
-            if sid_str in u_ignore or (s_username and s_username in u_ignore):
+            # Проверка, включён ли автоответ пользователем
+            if not is_autorespond_enabled(uid):
                 return
             
-            text = event.text or ""
-            if text:
-                reply = await ask_gemini(text, user_id=user_id)
-                await event.reply(reply)
-                logger.info(f"Юзербот (аккаунт {user_id}) ответил на сообщение от {event.sender_id}")
+            sender = await event.get_sender()
+            if not sender or getattr(sender, "bot", False):
+                return
+            
+            sender_id = event.sender_id
+            sender_username = (sender.username or "").lower().replace("@", "")
+            
+            # Проверка игнор-листа пользователя
+            u_ignore = [str(x).lower().replace("@", "") for x in get_user_ignore(uid)]
+            if str(sender_id) in u_ignore or sender_username in u_ignore:
+                return
+            
+            # Игнорируем сообщения от самого бота-пульта
+            bot_me = await bot_client.get_me()
+            if sender_id == bot_me.id:
+                return
 
+            text = event.raw_text
+            if not text:
+                return
+
+            logger.info(f"Личное сообщение для аккаунта {uid} от {sender_id}: {text[:30]}")
+            
+            # Генерация ответа ИИ с учётом персональных правил пользователя
+            reply_text = await ask_gemini(text, user_id=uid)
+            try:
+                await asyncio.sleep(1.5)
+                await event.respond(reply_text)
+                
+                # Уведомление в бота-пульта
+                sender_name = getattr(sender, "first_name", "Собеседник") or "Собеседник"
+                notice = (
+                    f"🤖 **ИИ ответил на вашем аккаунте:**\n"
+                    f"👤 Собеседник: {sender_name} (ID: `{sender_id}`)\n"
+                    f"💬 Вопрос: _{text}_\n"
+                    f"✍️ Ответ ИИ: _{reply_text}_"
+                )
+                await bot_client.send_message(uid, notice)
+            except Exception as e:
+                logger.error(f"Ошибка ответа на аккаунте {uid}: {e}")
+
+        active_user_clients[uid] = u_client
+        logger.info(f"Юзербот для аккаунта {uid} успешно запущен!")
+        return u_client
     except Exception as e:
-        logger.error(f"Не удалось запустить юзербота для {user_id}: {e}")
+        logger.error(f"Не удалось запустить клиент для {uid}: {e}")
+        return None
 
-USER_COMMANDS_TEXT = (
-    "👋 **Добро пожаловать в бота**\n\n"
-    "**Автоответчик:**\n"
-    "• `/pause` — приостановить автоответ\n"
-    "• `/resume` — возобновить автоответ\n\n"
-    "**Игнор-лист:**\n"
-    "• `/ignore` — список людей в игноре\n"
-    "• `/ignore @юзер` или `/ignore ID` — добавить в игнор\n"
-    "• `/unignore @юзер` или `/unignore ID` — убрать из игнора\n\n"
-    "**Управление юзерботом:**\n"
-    "• `/status` — статус системы и нейросети\n"
-    "• `/rules` — список правил автоответов\n"
-    "• `/addrule <текст>` — добавить правило\n"
-    "• `/delrule <номер>` — удалить правило\n"
-    "• `/send @username текст` — написать от своего личного имени\n"
-    "• `/post @channel тема` — опубликовать пост в канал"
-)
-
-def is_user_authorized(uid: int) -> bool:
-    return uid == OWNER_ID or str(uid) in client_sessions
-
-def get_client_buttons(uid: int):
+def get_client_menu_buttons(uid: int):
     is_on = is_autorespond_enabled(uid)
     toggle_text = "🟢 Автоответ: ВКЛ" if is_on else "🔴 Автоответ: ВЫКЛ"
     return [
         [Button.inline(toggle_text, data="toggle_autorespond")],
-        [Button.inline("⭐ Тарифы и продление", data="show_plans")],
-        [Button.inline("⏳ Моя подписка", data="my_sub")],
-        [Button.inline("🔄 Переподключить номер", data="auth_start")]
+        [Button.inline("📜 Мои правила", data="menu_rules"), Button.inline("🚫 Игнор-лист", data="menu_ignore")],
+        [Button.inline("⏳ Моя подписка", data="menu_sub"), Button.inline("⭐ Продлить подписку", data="show_plans")],
+        [Button.inline("❓ Помощь по командам", data="menu_help")]
     ]
 
-@bot_client.on(events.NewMessage(pattern="^/test_client"))
-async def cmd_test_client(event):
-    if event.sender_id == OWNER_ID:
-        test_client_mode.add(OWNER_ID)
-        await event.respond("🔄 Вы переключены в режим **обычного клиента**. Нажмите /start для проверки.\n\nВернуть панель владельца: `/admin`")
-
-@bot_client.on(events.NewMessage(pattern="^/admin"))
-async def cmd_admin(event):
-    if event.sender_id == OWNER_ID:
-        test_client_mode.discard(OWNER_ID)
-        await event.respond("👑 Права владельца возвращены! Нажмите /start для открытия панели владельца.")
-
+# Команды паузы и возобновления автоответа
 @bot_client.on(events.NewMessage(pattern="^/pause"))
 async def cmd_pause(event):
     uid = event.sender_id
@@ -279,7 +301,7 @@ async def cmd_pause(event):
         await event.respond("❌ Сначала подключите свой Telegram через команду /start")
         return
     set_autorespond(uid, False)
-    await event.respond("🔴 **Автоответчик приостановлен.**\nЧтобы включить снова: `/resume` или кнопка под меню.", buttons=get_client_buttons(uid))
+    await event.respond("🔴 **Автоответчик приостановлен.**\nБот не будет отвечать на входящие сообщения. Чтобы включить обратно, отправьте /resume или нажмите кнопку в меню.")
 
 @bot_client.on(events.NewMessage(pattern="^/resume"))
 async def cmd_resume(event):
@@ -288,235 +310,342 @@ async def cmd_resume(event):
         await event.respond("❌ Сначала подключите свой Telegram через команду /start")
         return
     set_autorespond(uid, True)
-    await event.respond("🟢 **Автоответчик возобновлён.**\nИИ снова отвечает на входящие сообщения.", buttons=get_client_buttons(uid))
+    await event.respond("🟢 **Автоответчик возобновлён!**\nИИ снова отвечает на входящие сообщения согласно вашим правилам.")
 
 @bot_client.on(events.NewMessage(pattern="^/start"))
-async def bot_start(event):
+async def cmd_start(event):
     sender_id = event.sender_id
-    is_owner = (sender_id == OWNER_ID and OWNER_ID not in test_client_mode)
     
-    if is_owner:
-        owner_buttons = [
+    # 1. Если это владелец (в режиме администратора)
+    if is_owner_actual(sender_id):
+        buttons = [
             [Button.inline("🟢 Автоответ: ВКЛ" if is_autorespond_enabled(OWNER_ID) else "🔴 Автоответ: ВЫКЛ", data="toggle_autorespond")],
-            [Button.inline("👥 Список подписчиков", data="owner_users_list")]
+            [Button.inline("📊 Статус системы", data="owner_status"), Button.inline("👥 Пользователи", data="owner_users")],
+            [Button.inline("📜 Мои правила", data="menu_rules"), Button.inline("🚫 Мой игнор-лист", data="menu_ignore")],
+            [Button.inline("🧪 Войти как обычный клиент", data="test_client_on")]
         ]
-        owner_text = (
-            "👑 **Панель владельца**\n\n"
-            "**Тарифы и подписчики:**\n"
-            "• `/users` — список всех пользователей и их подписок\n"
-            "• `/give ID ДНИ` — начислить дни подписки вручную\n"
-            "• `/revoke ID` — аннулировать подписку пользователя\n"
-            "• `/test_client` — протестировать вид бота от лица клиента\n\n"
-            + USER_COMMANDS_TEXT
+        text = (
+            "👑 **Панель управления владельца**\n\n"
+            "Вы можете управлять как своим личным юзерботом, так и всей системой сервиса.\n\n"
+            "**Команды управления юзерботом:**\n"
+            "• `/pause` и `/resume` — вкл/выкл автоответчик\n"
+            "• `/rules` — список ваших правил для ИИ\n"
+            "• `/addrule <текст>` — добавить правило\n"
+            "• `/delrule <номер>` — удалить правило\n"
+            "• `/ignore` — список людей в игноре\n"
+            "• `/ignore @юзер` — добавить в игнор\n"
+            "• `/unignore @юзер` — убрать из игнора\n"
+            "• `/send @юзер текст` — написать от личного имени\n"
+            "• `/post @канал тема` — пост через Gemini\n\n"
+            "**Команды администратора:**\n"
+            "• `/status` — статус бота и сервисов\n"
+            "• `/users` — список пользователей и подписок\n"
+            "• `/give ID ДНИ` — начислить подписку вручную"
         )
-        await event.respond(owner_text, buttons=owner_buttons)
-    else:
-        is_active, days = check_or_create_sub(sender_id)
-        is_connected = str(sender_id) in client_sessions
-        
-        if is_connected:
-            await event.respond(USER_COMMANDS_TEXT, buttons=get_client_buttons(sender_id))
-        else:
-            status_text = f"активна (осталось {days} дн.)" if is_active else "закончилась"
-            buttons = [
-                [Button.inline("📱 Подключить свой Telegram", data="auth_start")],
-                [Button.inline("⭐ Тарифы и продление", data="show_plans")],
-                [Button.inline("⏳ Моя подписка", data="my_sub")]
-            ]
-            await event.respond(
-                f"👋 **Добро пожаловать в ИИ-Ассистент!**\n\n"
-                f"• Подписка: **{status_text}** (3 дня бесплатно)\n"
-                f"• Статус юзербота: ❌ **Аккаунт не подключен**\n\n"
-                f"Нажмите кнопку **«📱 Подключить свой Telegram»**, чтобы привязать номер телефона и запустить автоответчик!",
-                buttons=buttons
-            )
+        await event.respond(text, buttons=buttons)
+        return
 
+    # 2. Если это обычный пользователь (или владелец в тестовом режиме)
+    is_active, days_left = check_or_create_sub(sender_id)
+    
+    if not is_user_authorized(sender_id):
+        # Пользователь ещё не авторизовал свой аккаунт
+        buttons = [
+            [Button.inline("📱 Подключить свой Telegram", data="auth_start")],
+            [Button.inline("⏳ Моя подписка", data="menu_sub"), Button.inline("⭐ Тарифы", data="show_plans")]
+        ]
+        text = (
+            "👋 **Добро пожаловать в ИИ-Ассистент для Telegram!**\n\n"
+            f"🎁 Вам начислен **пробный период: {days_left} дн.**\n\n"
+            "Бот умеет подключаться к вашему Telegram-аккаунту и отвечать на входящие сообщения "
+            "с помощью умной нейросети Gemini 2.0 Flash по вашим личным правилам.\n\n"
+            "Нажмите кнопку **«📱 Подключить свой Telegram»** ниже, чтобы начать."
+        )
+        await event.respond(text, buttons=buttons)
+    else:
+        # Пользователь уже подключил аккаунт — выдаём полноценный пульт
+        buttons = get_client_menu_buttons(sender_id)
+        if sender_id in test_client_mode:
+            buttons.append([Button.inline("🔙 Вернуться в режим владельца", data="test_client_off")])
+            
+        text = (
+            "👋 **Добро пожаловать в бота**\n\n"
+            "**Игнор-лист:**\n"
+            "• `/ignore` — список людей в игноре\n"
+            "• `/ignore @юзер` или `/ignore ID` — добавить в игнор\n"
+            "• `/unignore @юзер` или `/unignore ID` — убрать из игнора\n\n"
+            "**Управление автоответами:**\n"
+            "• `/pause` — приостановить автоответы\n"
+            "• `/resume` — возобновить автоответы\n\n"
+            "**Управление юзерботом:**\n"
+            "• `/status` — статус системы и нейросети\n"
+            "• `/rules` — список правил автоответов\n"
+            "• `/addrule <текст>` — добавить правило\n"
+            "• `/delrule <номер>` — удалить правило\n"
+            "• `/send @username текст` — написать от своего личного имени\n"
+            "• `/post @channel тема` — опубликовать пост в канал"
+        )
+        await event.respond(text, buttons=buttons)
+
+# Обработка нажатий на инлайн-кнопки
 @bot_client.on(events.CallbackQuery)
 async def callback_handler(event):
     data = event.data.decode("utf-8")
     sender_id = event.sender_id
 
+    # Переключение автоответа по кнопке
     if data == "toggle_autorespond":
         new_state = toggle_autorespond(sender_id)
-        state_str = "включён 🟢" if new_state else "приостановлен 🔴"
-        await event.answer(f"Автоответчик {state_str}!", alert=False)
+        status_word = "🟢 включён" if new_state else "🔴 выключен"
+        await event.answer(f"Автоответчик {status_word}!", alert=False)
+        
+        # Обновляем кнопку в меню
+        if is_owner_actual(sender_id):
+            buttons = [
+                [Button.inline("🟢 Автоответ: ВКЛ" if new_state else "🔴 Автоответ: ВЫКЛ", data="toggle_autorespond")],
+                [Button.inline("📊 Статус системы", data="owner_status"), Button.inline("👥 Пользователи", data="owner_users")],
+                [Button.inline("📜 Мои правила", data="menu_rules"), Button.inline("🚫 Мой игнор-лист", data="menu_ignore")],
+                [Button.inline("🧪 Войти как обычный клиент", data="test_client_on")]
+            ]
+        else:
+            buttons = get_client_menu_buttons(sender_id)
+            if sender_id in test_client_mode:
+                buttons.append([Button.inline("🔙 Вернуться в режим владельца", data="test_client_off")])
         try:
-            if sender_id == OWNER_ID and OWNER_ID not in test_client_mode:
-                owner_buttons = [
-                    [Button.inline("🟢 Автоответ: ВКЛ" if new_state else "🔴 Автоответ: ВЫКЛ", data="toggle_autorespond")],
-                    [Button.inline("👥 Список подписчиков", data="owner_users_list")]
-                ]
-                await event.edit(buttons=owner_buttons)
-            else:
-                await event.edit(buttons=get_client_buttons(sender_id))
+            await event.edit(buttons=buttons)
         except Exception:
             pass
         return
 
-    elif data == "owner_users_list":
-        if sender_id != OWNER_ID:
-            await event.answer("Доступно только владельцу.", alert=True)
-            return
-        await event.answer()
-        now = datetime.utcnow()
-        text = "👥 **Список пользователей и подписок:**\n\n"
-        if not subs:
-            text += "Пользователей пока нет."
-        else:
-            for uid_str, data_sub in subs.items():
-                exp_dt = datetime.fromisoformat(data_sub["expires_at"])
-                active = "🟢" if exp_dt > now else "🔴"
-                conn = "📱 Да" if uid_str in client_sessions else "❌ Нет"
-                text += f"• `{uid_str}`: {active} до {exp_dt.strftime('%d.%m.%Y')} | Вход: {conn}\n"
-        await event.respond(text)
+    # Переключение тестового режима для владельца
+    if data == "test_client_on" and sender_id == OWNER_ID:
+        test_client_mode.add(OWNER_ID)
+        await event.answer("Режим обычного клиента включён!")
+        await cmd_start(event)
         return
 
-    elif data == "show_plans":
-        await event.answer()
-        plans_text = (
-            "⭐ **Тарифные планы:**\n\n"
-            "1. **Пробный:** 3 дня бесплатно (уже активен)\n"
-            "2. **План 1 (30 дней):** 50 ⭐️ звёзд\n"
-            "3. **План 2 (90 дней):** 150 ⭐️ звёзд\n\n"
-            f"**Как оплатить:**\n"
-            f"1. Перейдите в профиль владельца: {PROFILE_TAG}\n"
-            f"2. Отправьте подарок в профиль на сумму 50 или 150 звёзд\n"
-            f"3. После отправки нажмите кнопку подтверждения ниже:"
+    if data == "test_client_off" and sender_id == OWNER_ID:
+        test_client_mode.discard(OWNER_ID)
+        await event.answer("Возвращён режим администратора!")
+        await cmd_start(event)
+        return
+
+    # Меню подписки
+    if data == "menu_sub":
+        is_active, days_left = check_or_create_sub(sender_id)
+        status_txt = f"🟢 Активна (осталось {days_left} дн.)" if is_active else "🔴 Истекла"
+        auto_line = "🟢 Включён" if is_autorespond_enabled(sender_id) else "🔴 Выключен"
+        text = (
+            f"👤 **Ваш ID:** `{sender_id}`\n"
+            f"Статус подписки: {status_txt}\n"
+            f"Автоответчик: {auto_line}\n"
+            f"Telegram-аккаунт: {'✅ Подключён' if is_user_authorized(sender_id) else '❌ Не подключён'}\n"
         )
         buttons = [
-            [Button.inline("⭐️ Я перевёл 50 звёзд (30 дней)", data="claim_stars_50")],
-            [Button.inline("⭐️ Я перевёл 150 звёзд (90 дней)", data="claim_stars_150")],
-            [Button.inline("🔙 Назад в меню", data="main_menu")]
+            [Button.inline("⭐ Продлить подписку", data="show_plans")],
+            [Button.inline("🔙 Назад", data="back_main")]
         ]
-        await event.edit(plans_text, buttons=buttons)
+        await event.edit(text, buttons=buttons)
         return
 
-    elif data == "main_menu":
-        await event.answer()
-        is_connected = str(sender_id) in client_sessions
-        if is_connected:
-            await event.edit(USER_COMMANDS_TEXT, buttons=get_client_buttons(sender_id))
-        else:
-            is_active, days = check_or_create_sub(sender_id)
-            status_text = f"активна (осталось {days} дн.)" if is_active else "закончилась"
-            buttons = [
-                [Button.inline("📱 Подключить свой Telegram", data="auth_start")],
-                [Button.inline("⭐ Тарифы и продление", data="show_plans")],
-                [Button.inline("⏳ Моя подписка", data="my_sub")]
-            ]
-            await event.edit(
-                f"👋 **Главное меню**\n\n"
-                f"• Подписка: **{status_text}**\n"
-                f"• Статус юзербота: ❌ **Аккаунт не подключен**",
-                buttons=buttons
-            )
-        return
-
-    elif data == "my_sub":
-        is_active, days = check_or_create_sub(sender_id)
-        exp_str = subs.get(str(sender_id), {}).get("expires_at", "")
-        formatted_date = ""
-        if exp_str:
-            formatted_date = datetime.fromisoformat(exp_str).strftime("%d.%m.%Y")
-        
-        status_line = f"🟢 Активна (до {formatted_date}, осталось ~{days} дн.)" if is_active else "🔴 Закончилась"
-        is_connected = "🟢 Подключен" if str(sender_id) in client_sessions else "❌ Не подключен"
-        auto_line = "🟢 Включён" if is_autorespond_enabled(sender_id) else "🔴 Выключен"
-        
-        await event.answer(
-            f"Ваша подписка: {status_line}\nЮзербот: {is_connected}\nАвтоответчик: {auto_line}",
-            alert=True
+    # Тарифы
+    if data == "show_plans":
+        text = (
+            "⭐ **Доступные тарифные планы:**\n\n"
+            "1️⃣ **1 месяц (30 дней)** — `50 ⭐️` Telegram Stars\n"
+            "2️⃣ **3 месяца (90 дней)** — `150 ⭐️` Telegram Stars\n\n"
+            f"Для оплаты отправьте подарок звёздами в профиль владельца: **{PROFILE_TAG}**\n"
+            "После отправки подарка нажмите кнопку подтверждения ниже:"
         )
+        buttons = [
+            [Button.inline("🎁 Я отправил 50 ⭐️ (1 мес)", data="claim_50")],
+            [Button.inline("🎁 Я отправил 150 ⭐️ (3 мес)", data="claim_150")],
+            [Button.inline("🔙 Назад", data="back_main")]
+        ]
+        await event.edit(text, buttons=buttons)
         return
 
-    elif data.startswith("claim_stars_"):
-        amount = int(data.split("_")[-1])
-        days = 30 if amount == 50 else 90
-        await event.answer("Заявка отправлена владельцу!", alert=True)
+    # Заявка на проверку оплаты
+    if data in ["claim_50", "claim_150"]:
+        plan_name = "50 ⭐️ (30 дней)" if data == "claim_50" else "150 ⭐️ (90 дней)"
+        days = 30 if data == "claim_50" else 90
+        await event.answer("Заявка отправлена владельцу на проверку!", alert=True)
         await event.edit(
-            f"✅ **Заявка на {amount} ⭐️ отправлена!**\n\n"
-            f"Ожидайте подтверждения от владельца. Подписка будет продлена на **{days} дней**.",
-            buttons=[[Button.inline("🔙 Назад в меню", data="main_menu")]]
+            "⏳ **Заявка передана администратору.**\n"
+            "После проверки поступления подарка звёзд подписка будет активирована автоматически.",
+            buttons=[[Button.inline("🔙 В главное меню", data="back_main")]]
         )
-
-        owner_confirm_buttons = [
-            [
-                Button.inline(f"✅ Одобрить {days} дн.", data=f"approve_{sender_id}_{days}"),
-                Button.inline("❌ Отклонить", data=f"reject_{sender_id}")
-            ]
+        admin_btns = [
+            [Button.inline("✅ Одобрить", data=f"approve_{sender_id}_{days}"),
+             Button.inline("❌ Отклонить", data=f"reject_{sender_id}")]
         ]
-        u_info = f"ID: `{sender_id}`"
+        user_info = f"ID: `{sender_id}`"
         try:
-            sender_ent = await bot_client.get_entity(sender_id)
-            if sender_ent.username:
-                u_info += f" (@{sender_ent.username})"
+            u_entity = await bot_client.get_entity(sender_id)
+            if u_entity.username:
+                user_info += f" (@{u_entity.username})"
         except Exception:
             pass
-
         await bot_client.send_message(
             OWNER_ID,
-            f"⭐️ **Новая заявка на оплату звёздами!**\n\n"
-            f"Пользователь: {u_info}\n"
-            f"Сумма: **{amount} ⭐️** (на {days} дней)\n\n"
-            f"Проверьте свой личный профиль {PROFILE_TAG} на наличие подарка и подтвердите:",
-            buttons=owner_confirm_buttons
+            f"🔔 **Заявка на оплату звёздами:**\nПользователь: {user_info}\nТариф: {plan_name}",
+            buttons=admin_btns
         )
         return
 
-    elif data.startswith("approve_"):
-        if sender_id != OWNER_ID:
-            await event.answer("Только владелец может подтверждать оплату.", alert=True)
-            return
-        parts = data.split("_")
-        target_uid = int(parts[1])
-        days = int(parts[2])
-        new_exp = add_days_to_sub(target_uid, days)
-        await event.edit(f"✅ Подписка для `{target_uid}` успешно продлена на **{days} дней** (до {new_exp})!")
+    # Подтверждение / отказ администратором
+    if data.startswith("approve_") and sender_id == OWNER_ID:
+        _, target_uid_str, days_str = data.split("_")
+        target_uid = int(target_uid_str)
+        days = int(days_str)
+        new_date = add_days_to_sub(target_uid, days)
+        await event.edit(f"✅ Подписка для `{target_uid}` продлена на {days} дн. (до {new_date})")
         try:
             await bot_client.send_message(
                 target_uid,
-                f"🎉 **Оплата подтверждена!**\n\nВам начислено **{days} дней** подписки (до {new_exp}). Приятного использования!"
+                f"🎉 **Ваша подписка успешно активирована!**\n"
+                f"Начислено: {days} дн. Действует до: {new_date}\n"
+                f"Приятного пользования ассистентом!"
             )
         except Exception:
             pass
         return
 
-    elif data.startswith("reject_"):
-        if sender_id != OWNER_ID:
-            await event.answer("Только владелец может отклонять.", alert=True)
-            return
-        target_uid = int(data.split("_")[1])
+    if data.startswith("reject_") and sender_id == OWNER_ID:
+        _, target_uid_str = data.split("_")
+        target_uid = int(target_uid_str)
         await event.edit(f"❌ Заявка от `{target_uid}` отклонена.")
         try:
             await bot_client.send_message(
                 target_uid,
-                "❌ **Заявка отклонена.**\nПодарок не был обнаружен. Если произошла ошибка, свяжитесь с владельцем."
+                "❌ **Оплата не подтверждена.** Пожалуйста, убедитесь, что вы отправили подарок в профиль владельца, или напишите в поддержку."
             )
         except Exception:
             pass
         return
 
-    elif data == "auth_start":
-        await event.answer()
-        auth_states[sender_id] = {"step": "phone"}
-        await event.respond(
-            "📱 **Подключение вашего Telegram-аккаунта**\n\n"
-            "Отправьте ваш номер телефона в международном формате.\n"
-            "Пример: `+79991234567`\n\n"
-            "_Для отмены отправьте /start_"
+    # Статус системы (для владельца)
+    if data == "owner_status" and is_owner_actual(sender_id):
+        sub_count = len(subs)
+        rules_count = len(get_user_rules(OWNER_ID))
+        ignore_count = len(get_user_ignore(OWNER_ID))
+        clients_count = len(active_user_clients)
+        is_on = "🟢 Включён" if is_autorespond_enabled(OWNER_ID) else "🔴 Выключен"
+        txt = (
+            "📊 **Статус системы:**\n\n"
+            f"• Модель ИИ: Gemini 2.0 Flash\n"
+            f"• Ключ Gemini: {'✅ Подключён' if GEMINI_KEY else '❌ Отсутствует'}\n"
+            f"• Ваш автоответчик: {is_on}\n"
+            f"• Ваших правил: {rules_count}\n"
+            f"• В игноре у вас: {ignore_count}\n"
+            f"• Активных юзерботов: {clients_count}\n"
+            f"• Всего пользователей в базе: {sub_count}\n"
         )
+        await event.edit(txt, buttons=[[Button.inline("🔙 Назад", data="back_main")]])
         return
 
-# Пошаговая авторизация Telegram
+    # Пользователи (для владельца)
+    if data == "owner_users" and is_owner_actual(sender_id):
+        now = datetime.utcnow()
+        txt = "👥 **Пользователи бота:**\n\n"
+        if not subs:
+            txt += "Пока никого нет."
+        else:
+            for u_id, s_data in list(subs.items())[:15]:
+                exp = datetime.fromisoformat(s_data["expires_at"])
+                days_left = max(0, (exp - now).days)
+                has_bot = "📱" if u_id in client_sessions else "⏳"
+                txt += f"• `{u_id}`: {days_left} дн. {has_bot}\n"
+        await event.edit(txt, buttons=[[Button.inline("🔙 Назад", data="back_main")]])
+        return
+
+    # Правила пользователя
+    if data == "menu_rules":
+        u_rules = get_user_rules(sender_id)
+        if not u_rules:
+            txt = (
+                "📜 **У вас пока нет добавленных правил.**\n\n"
+                "Вы можете добавить их командой:\n`/addrule Отвечай кратко и дружелюбно`"
+            )
+        else:
+            txt = "📜 **Ваши правила для ИИ:**\n\n"
+            for idx, r in enumerate(u_rules, 1):
+                txt += f"{idx}. {r}\n"
+            txt += "\nУдалить правило: `/delrule <номер>`"
+        await event.edit(txt, buttons=[[Button.inline("🔙 Назад", data="back_main")]])
+        return
+
+    # Игнор-лист пользователя
+    if data == "menu_ignore":
+        u_ignore = get_user_ignore(sender_id)
+        if not u_ignore:
+            txt = (
+                "🚫 **Ваш игнор-лист пуст.**\n\n"
+                "Бот отвечает всем собеседникам.\n"
+                "Чтобы добавить кого-то в игнор, отправьте команду:\n"
+                "`/ignore @username` или `/ignore ID`"
+            )
+        else:
+            txt = "🚫 **Люди в вашем игнор-листе:**\n\n"
+            for idx, item in enumerate(u_ignore, 1):
+                txt += f"{idx}. `{item}`\n"
+            txt += "\nУбрать из игнора: `/unignore @юзер`"
+        await event.edit(txt, buttons=[[Button.inline("🔙 Назад", data="back_main")]])
+        return
+
+    # Помощь по командам
+    if data == "menu_help":
+        txt = (
+            "❓ **Справка по командам:**\n\n"
+            "• `/pause` — приостановить автоответчик\n"
+            "• `/resume` — возобновить автоответчик\n"
+            "• `/rules` — посмотреть список ваших правил\n"
+            "• `/addrule текст` — добавить новое правило\n"
+            "• `/delrule номер` — удалить правило\n"
+            "• `/ignore @юзер` — не отвечать этому человеку\n"
+            "• `/unignore @юзер` — снова отвечать человеку\n"
+            "• `/send @юзер текст` — написать от вашего аккаунта\n"
+            "• `/post @канал тема` — пост через нейросеть"
+        )
+        await event.edit(txt, buttons=[[Button.inline("🔙 Назад", data="back_main")]])
+        return
+
+    # Кнопка «Назад»
+    if data == "back_main":
+        await cmd_start(event)
+        return
+
+    # Начало процесса авторизации личного аккаунта
+    if data == "auth_start":
+        auth_states[sender_id] = {"step": "phone"}
+        text = (
+            "📱 **Подключение вашего Telegram-аккаунта**\n\n"
+            "Пожалуйста, отправьте ваш номер телефона в международном формате (с плюсом).\n\n"
+            "Пример: `+79991234567`\n\n"
+            "_Для отмены отправьте /cancel_"
+        )
+        await event.edit(text, buttons=[[Button.inline("❌ Отмена", data="auth_cancel")]])
+        return
+
+    if data == "auth_cancel":
+        auth_states.pop(sender_id, None)
+        await event.edit("Авторизация отменена.", buttons=[[Button.inline("🔙 В главное меню", data="back_main")]])
+        return
+
+# Пошаговая авторизация в чате бота
 @bot_client.on(events.NewMessage)
-async def auth_flow(event):
+async def auth_message_flow(event):
+    if not event.is_private or not event.text:
+        return
+    
     sender_id = event.sender_id
     if sender_id not in auth_states:
         return
-
-    text = (event.text or "").strip()
-    if text.startswith("/"):
+    
+    text = event.text.strip()
+    if text == "/cancel":
         auth_states.pop(sender_id, None)
+        await event.respond("Авторизация отменена.", buttons=[[Button.inline("В главное меню", data="back_main")]])
         return
 
     state = auth_states[sender_id]
@@ -526,170 +655,112 @@ async def auth_flow(event):
     if step == "phone":
         phone = text.replace(" ", "").replace("-", "")
         if not (phone.startswith("+") and phone[1:].isdigit() and len(phone) >= 10):
-            await event.respond("❌ Некорректный формат номера. Введите номер с плюсом, например: `+79991234567`")
+            await event.respond("❌ Неверный формат номера. Введите номер с кодом страны, например: `+79991234567`")
             return
         
-        await event.respond("⏳ Отправляю запрос на код в официальный Telegram...")
+        await event.respond("⏳ Отправляю код подтверждения в ваш Telegram...")
         temp_client = TelegramClient(StringSession(), API_ID, API_HASH)
         await temp_client.connect()
         try:
-            code_result = await temp_client.send_code_request(phone)
-            auth_states[sender_id] = {
-                "step": "code",
-                "phone": phone,
-                "phone_code_hash": code_result.phone_code_hash,
-                "temp_client": temp_client
-            }
+            send_code = await temp_client.send_code_request(phone)
+            state["client"] = temp_client
+            state["phone"] = phone
+            state["phone_code_hash"] = send_code.phone_code_hash
+            state["step"] = "code"
             await event.respond(
-                "📩 **Код отправлен!**\n\n"
-                "Telegram прислал вам проверочный код в официальный сервисный чат Telegram.\n"
-                "**Внимание:** Введите код через пробелы, например: `1 2 3 4 5` (чтобы Telegram не скрыл сообщение)."
+                "📩 **Код подтверждения отправлен в ваш официальный Telegram!**\n\n"
+                "Пожалуйста, пришлите полученный код в чат.\n"
+                "_(Если код не приходит, проверьте правильность номера)_",
+                buttons=[[Button.inline("❌ Отмена", data="auth_cancel")]]
             )
-        except Exception as e:
-            await temp_client.disconnect()
+        except FloodWaitError as e:
+            await event.respond(f"⏳ Слишком много попыток. Подождите {e.seconds} сек.")
             auth_states.pop(sender_id, None)
-            await event.respond(f"❌ Не удалось отправить код: {e}\nПопробуйте снова через команду /start")
+        except Exception as e:
+            logger.error(f"Ошибка запроса кода: {e}")
+            await event.respond(f"❌ Ошибка отправки кода: {e}\nПопробуйте позже.")
+            auth_states.pop(sender_id, None)
+        return
 
-    # Шаг 2: ввод кода из Telegram
-    elif step == "code":
-        code = text.replace(" ", "").replace("-", "")
-        temp_client = state.get("temp_client")
+    # Шаг 2: ввод кода подтверждения
+    if step == "code":
+        code = text.replace(" ", "").strip()
+        temp_client = state.get("client")
         phone = state.get("phone")
         phone_code_hash = state.get("phone_code_hash")
+        
+        if not temp_client:
+            await event.respond("Сессия устарела. Начните сначала командой /start")
+            auth_states.pop(sender_id, None)
+            return
 
+        await event.respond("⏳ Проверяю код...")
         try:
             await temp_client.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash)
+            # Успешный вход без 2FA
             session_str = temp_client.session.save()
             client_sessions[str(sender_id)] = session_str
             save_json(SESSIONS_FILE, client_sessions)
             auth_states.pop(sender_id, None)
             
-            await event.respond(
-                "🎉 **Авторизация успешна!**\n\n"
-                "Ваш Telegram-аккаунт успешно подключен.\n"
-                "Теперь ИИ-юзербот будет автоматически отвечать на входящие сообщения в вашей личке!\n\n"
-                + USER_COMMANDS_TEXT,
-                buttons=get_client_buttons(sender_id)
-            )
+            # Запуск клиента
             asyncio.create_task(start_user_client(sender_id, session_str))
-
-        except SessionPasswordNeededError:
-            auth_states[sender_id]["step"] = "2fa"
+            
             await event.respond(
-                "🔐 **У вас включена двухфакторная аутентификация (2FA)**\n\n"
-                "Пожалуйста, введите ваш облачный пароль от Telegram:"
+                "🎉 **Ваш Telegram-аккаунт успешно подключён!**\n\n"
+                "Теперь нейросеть будет отвечать на ваши входящие личные сообщения.\n"
+                "Отправьте /start, чтобы открыть панель управления.",
+                buttons=get_client_menu_buttons(sender_id)
+            )
+        except SessionPasswordNeededError:
+            # Требуется 2FA облачный пароль
+            state["step"] = "password"
+            await event.respond(
+                "🔐 **У вас включена двухфакторная аутентификация (2FA).**\n\n"
+                "Пожалуйста, отправьте ваш облачный пароль от аккаунта Telegram:",
+                buttons=[[Button.inline("❌ Отмена", data="auth_cancel")]]
             )
         except PhoneCodeInvalidError:
-            await event.respond("❌ Неверный код подтверждения. Попробуйте ввести ещё раз через пробелы:")
+            await event.respond("❌ Неверный код. Попробуйте ввести ещё раз:")
         except Exception as e:
-            await temp_client.disconnect()
+            logger.error(f"Ошибка входа по коду: {e}")
+            await event.respond(f"❌ Ошибка входа: {e}")
             auth_states.pop(sender_id, None)
-            await event.respond(f"❌ Ошибка входа: {e}\nПопробуйте снова через /start")
+        return
 
-    # Шаг 3: ввод пароля 2FA
-    elif step == "2fa":
-        temp_client = state.get("temp_client")
+    # Шаг 3: ввод облачного пароля 2FA
+    if step == "password":
         password = text
+        temp_client = state.get("client")
+        if not temp_client:
+            await event.respond("Сессия устарела. Начните заново с команды /start")
+            auth_states.pop(sender_id, None)
+            return
+
+        await event.respond("⏳ Проверяю облачный пароль...")
         try:
             await temp_client.sign_in(password=password)
             session_str = temp_client.session.save()
             client_sessions[str(sender_id)] = session_str
             save_json(SESSIONS_FILE, client_sessions)
             auth_states.pop(sender_id, None)
-
-            await event.respond(
-                "🎉 **Авторизация успешна!**\n\n"
-                "Ваш аккаунт подключен, юзербот запущен и готов к работе!\n\n"
-                + USER_COMMANDS_TEXT,
-                buttons=get_client_buttons(sender_id)
-            )
+            
+            # Запуск клиента
             asyncio.create_task(start_user_client(sender_id, session_str))
-
+            
+            await event.respond(
+                "🎉 **Авторизация успешно завершена!**\n\n"
+                "Ваш аккаунт подключён к автоответчику.\n"
+                "Отправьте /start, чтобы открыть меню настроек.",
+                buttons=get_client_menu_buttons(sender_id)
+            )
         except PasswordHashInvalidError:
-            await event.respond("❌ Неверный пароль 2FA. Попробуйте снова:")
+            await event.respond("❌ Неверный пароль двухфакторной аутентификации. Попробуйте ещё раз:")
         except Exception as e:
-            await temp_client.disconnect()
+            logger.error(f"Ошибка входа 2FA: {e}")
+            await event.respond(f"❌ Ошибка: {e}")
             auth_states.pop(sender_id, None)
-            await event.respond(f"❌ Ошибка при вводе пароля: {e}\nПопробуйте снова через /start")
-
-# Команды владельца
-@bot_client.on(events.NewMessage(pattern="^/give"))
-async def cmd_give(event):
-    if event.sender_id != OWNER_ID or OWNER_ID in test_client_mode:
         return
-    parts = event.text.split()
-    if len(parts) < 3:
-        await event.respond("Использование: `/give ID ДНИ`\nПример: `/give 123456789 30`")
-        return
-    try:
-        target_id = int(parts[1])
-        days = int(parts[2])
-        new_exp = add_days_to_sub(target_id, days)
-        await event.respond(f"✅ Пользователю `{target_id}` начислено {days} дней. Действует до: **{new_exp}**")
-        try:
-            await bot_client.send_message(target_id, f"🎉 Вам начислена подписка на **{days} дней** (до {new_exp})!")
-        except Exception:
-            pass
-    except Exception as e:
-        await event.respond(f"Ошибка: {e}")
-
-@bot_client.on(events.NewMessage(pattern="^/revoke"))
-async def cmd_revoke(event):
-    if event.sender_id != OWNER_ID or OWNER_ID in test_client_mode:
-        return
-    parts = event.text.split()
-    if len(parts) < 2 or not parts[1].isdigit():
-        await event.respond("Использование: `/revoke ID`")
-        return
-    target_id = parts[1]
-    if target_id in subs:
-        subs[target_id]["expires_at"] = datetime.utcnow().isoformat()
-        save_json(SUBS_FILE, subs)
-        await event.respond(f"✅ Подписка для `{target_id}` аннулирована.")
-    else:
-        await event.respond("❌ Пользователь не найден.")
-
-@bot_client.on(events.NewMessage(pattern="^/users"))
-async def cmd_users(event):
-    if event.sender_id != OWNER_ID or OWNER_ID in test_client_mode:
-        return
-    now = datetime.utcnow()
-    text = "👥 **Список пользователей и подписок:**\n\n"
-    if not subs:
-        text += "Пользователей пока нет."
-    else:
-        for uid_str, data in subs.items():
-            exp_dt = datetime.fromisoformat(data["expires_at"])
-            active = "🟢" if exp_dt > now else "🔴"
-            conn = "📱 Да" if uid_str in client_sessions else "❌ Нет"
-            text += f"• `{uid_str}`: {active} до {exp_dt.strftime('%d.%m.%Y')} | Вход: {conn}\n"
-    await event.respond(text)
-
-# Пользовательские команды (доступны авторизованным)
-@bot_client.on(events.NewMessage(pattern="^/status"))
-async def cmd_status(event):
-    uid = event.sender_id
-    if not is_user_authorized(uid):
-        await event.respond("❌ Сначала подключите свой Telegram через команду /start")
-        return
-    
-    is_active, days = check_or_create_sub(uid)
-    sub_line = f"🟢 Активна (~{days} дн.)" if is_active else "🔴 Закончилась"
-    is_conn = "🟢 Подключен" if str(uid) in client_sessions else "❌ Не подключен"
-    is_on = "🟢 Включён" if is_autorespond_enabled(uid) else "🔴 Приостановлен"
-    ai_status = "🟢 Подключен (Gemini 2.0 Flash)" if GEMINI_KEY else "🔴 Ключ не задан"
-    ignore_count = len(get_user_ignore(uid))
-    rules_count = len(get_user_rules(uid))
-
-    await event.respond(
-        f"📊 **Статус юзербота:**\n\n"
-        f"• Подписка: {sub_line}\n"
-        f"• Юзербот: {is_conn}\n"
-        f"• Автоответчик: {is_on}\n"
-        f"• Нейросеть: {ai_status}\n"
-        f"• Правил автоответа: **{rules_count}**\n"
-        f"• Людей в игноре: **{ignore_count}**"
-    )
 
 # Управление игнор-листом
 @bot_client.on(events.NewMessage(pattern="^/ignore"))
@@ -699,26 +770,25 @@ async def cmd_ignore(event):
         await event.respond("❌ Сначала подключите свой Telegram через команду /start")
         return
     parts = event.text.split(maxsplit=1)
-    u_ignore = get_user_ignore(uid)
     if len(parts) == 1:
+        u_ignore = get_user_ignore(uid)
         if not u_ignore:
-            await event.respond("📋 Ваш игнор-лист пуст. Бот отвечает всем входящим.")
-        else:
-            text = "📋 **Ваш игнор-лист:**\n\n"
-            for item in u_ignore:
-                text += f"• `{item}`\n"
-            text += "\nЧтобы убрать: `/unignore @username` или `/unignore ID`"
-            await event.respond(text)
+            await event.respond("🚫 **Ваш игнор-лист пуст.**\nДобавить: `/ignore @username` или `/ignore ID`")
+            return
+        txt = "🚫 **Люди в вашем игнор-листе:**\n\n"
+        for idx, item in enumerate(u_ignore, 1):
+            txt += f"{idx}. `{item}`\n"
+        await event.respond(txt)
         return
-
+    
     target = parts[1].strip()
-    norm_target = target.lower() if target.startswith("@") else target
-    if norm_target in u_ignore:
-        await event.respond(f"⚠️ `{target}` уже есть в вашем игнор-листе.")
-    else:
-        u_ignore.append(norm_target)
+    u_ignore = get_user_ignore(uid)
+    if target not in u_ignore:
+        u_ignore.append(target)
         set_user_ignore(uid, u_ignore)
-        await event.respond(f"🚫 `{target}` добавлен в игнор-лист. Бот не будет ему отвечать.")
+        await event.respond(f"✅ `{target}` добавлен в ваш игнор-лист! Бот не будет отвечать на его сообщения.")
+    else:
+        await event.respond(f"ℹ️ `{target}` уже находится в вашем игнор-листе.")
 
 @bot_client.on(events.NewMessage(pattern="^/unignore"))
 async def cmd_unignore(event):
@@ -731,16 +801,76 @@ async def cmd_unignore(event):
         await event.respond("Укажите кого убрать из игнора:\n`/unignore @username` или `/unignore ID`")
         return
     target = parts[1].strip()
-    norm_target = target.lower() if target.startswith("@") else target
     u_ignore = get_user_ignore(uid)
-    if norm_target in u_ignore:
-        u_ignore.remove(norm_target)
+    if target in u_ignore:
+        u_ignore.remove(target)
         set_user_ignore(uid, u_ignore)
-        await event.respond(f"✅ `{target}` удален из игнор-листа. Бот снова будет ему отвечать.")
+        await event.respond(f"✅ `{target}` удалён из игнор-листа. Бот снова будет отвечать.")
     else:
         await event.respond(f"❌ `{target}` не найден в вашем игнор-листе.")
 
-# Управление персональными правилами
+# Команды администратора
+@bot_client.on(events.NewMessage(pattern="^/status"))
+async def cmd_status(event):
+    uid = event.sender_id
+    if not is_user_authorized(uid) and not is_owner_actual(uid):
+        await event.respond("❌ Сначала подключите свой Telegram через команду /start")
+        return
+    
+    is_active, days_left = check_or_create_sub(uid)
+    sub_line = f"🟢 Активна ({days_left} дн.)" if is_active else "🔴 Истекла"
+    auto_line = "🟢 Включён" if is_autorespond_enabled(uid) else "🔴 Выключен"
+    
+    msg = (
+        f"📊 **Статус юзербота:**\n\n"
+        f"• ИИ-модель: Gemini 2.0 Flash\n"
+        f"• Ключ ИИ: {'✅ Активен' if GEMINI_KEY else '❌ Не настроен'}\n"
+        f"• Автоответчик: {auto_line}\n"
+        f"• Подписка: {sub_line}\n"
+        f"• Правил настроено: {len(get_user_rules(uid))}\n"
+        f"• Людей в игноре: {len(get_user_ignore(uid))}\n"
+    )
+    if is_owner_actual(uid):
+        msg += f"\n👑 **Система:**\n• Активных клиентов: {len(active_user_clients)}\n• База подписчиков: {len(subs)}"
+    await event.respond(msg)
+
+@bot_client.on(events.NewMessage(pattern="^/users"))
+async def cmd_users(event):
+    if not is_owner_actual(event.sender_id):
+        return
+    now = datetime.utcnow()
+    text = "👥 **Список пользователей и подписок:**\n\n"
+    if not subs:
+        text += "База пользователей пуста."
+    else:
+        for u_id, s_data in subs.items():
+            exp = datetime.fromisoformat(s_data["expires_at"])
+            days_left = max(0, (exp - now).days)
+            has_client = "✅ Бот запущен" if u_id in client_sessions else "⏳ Не авторизован"
+            text += f"• `{u_id}`: {days_left} дн. ({has_client})\n"
+    await event.respond(text)
+
+@bot_client.on(events.NewMessage(pattern="^/give"))
+async def cmd_give(event):
+    if not is_owner_actual(event.sender_id):
+        return
+    parts = event.text.split()
+    if len(parts) < 3 or not parts[1].isdigit() or not parts[2].isdigit():
+        await event.respond("Формат:\n`/give USER_ID ДНИ`\nПример: `/give 123456789 30`")
+        return
+    target_uid = int(parts[1])
+    days = int(parts[2])
+    new_date = add_days_to_sub(target_uid, days)
+    await event.respond(f"✅ Пользователю `{target_uid}` начислено {days} дн. подписки (до {new_date}).")
+    try:
+        await bot_client.send_message(
+            target_uid,
+            f"🎁 **Вам начислена подписка на {days} дней!**\nДействует до: {new_date}"
+        )
+    except Exception:
+        pass
+
+# Управление правилами
 @bot_client.on(events.NewMessage(pattern="^/rules"))
 async def cmd_rules(event):
     uid = event.sender_id
@@ -750,8 +880,8 @@ async def cmd_rules(event):
     u_rules = get_user_rules(uid)
     if not u_rules:
         await event.respond(
-            "📜 У вас пока нет персональных правил.\n"
-            "Добавьте первое правило командой:\n`/addrule Отвечай вежливо и кратко`"
+            "📜 **У вас пока нет настроенных правил.**\n\n"
+            "Добавьте правило командой:\n`/addrule Отвечай вежливо и кратко`"
         )
         return
     text = "📜 **Ваши правила автоответов:**\n\n"
@@ -865,9 +995,77 @@ async def bot_dialog(event):
             reply = await ask_gemini(event.text, user_id=sender_id)
             await event.respond(reply)
 
-# Веб-сервер для Render и фоновый запуск
+# --- CORS Middleware и API для веб-панели ---
+@web.middleware
+async def cors_middleware(request, handler):
+    if request.method == "OPTIONS":
+        response = web.Response(status=200)
+    else:
+        try:
+            response = await handler(request)
+        except web.HTTPException as ex:
+            response = ex
+        except Exception as e:
+            logger.error(f"API unhandled error: {e}", exc_info=True)
+            response = web.json_response({"ok": False, "error": str(e)}, status=500)
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Secret"
+    return response
+
+def check_admin_auth(request) -> bool:
+    if not ADMIN_SECRET:
+        logger.warning("ADMIN_SECRET не задан в переменных окружения Render!")
+        return False
+    q_sec = request.query.get("secret", "").strip()
+    if q_sec and q_sec == ADMIN_SECRET:
+        return True
+    x_sec = request.headers.get("X-Secret", "").strip()
+    if x_sec and x_sec == ADMIN_SECRET:
+        return True
+    auth = request.headers.get("Authorization", "").strip()
+    if auth.startswith("Bearer "):
+        if auth[7:].strip() == ADMIN_SECRET:
+            return True
+    return False
+
 async def health_check(request):
     return web.Response(text="Multi-Userbot service is running OK!", status=200)
+
+async def api_status(request):
+    if not check_admin_auth(request):
+        return web.json_response({"ok": False, "error": "Unauthorized (неверный или отсутствующий пароль ADMIN_SECRET)"}, status=401)
+    
+    owner_rules = get_user_rules(OWNER_ID)
+    owner_ignore = get_user_ignore(OWNER_ID)
+    autorespond_active = is_autorespond_enabled(OWNER_ID)
+    u_client = active_user_clients.get(OWNER_ID)
+    
+    return web.json_response({
+        "ok": True,
+        "bot_online": True,
+        "gemini_active": bool(GEMINI_KEY),
+        "autorespond": autorespond_active,
+        "owner_id": OWNER_ID,
+        "userbot_connected": bool(u_client),
+        "rules_count": len(owner_rules),
+        "ignore_count": len(owner_ignore),
+        "active_clients": len(active_user_clients),
+        "total_subscribers": len(subs)
+    })
+
+async def api_toggle_autorespond(request):
+    if not check_admin_auth(request):
+        return web.json_response({"ok": False, "error": "Unauthorized (неверный или отсутствующий пароль ADMIN_SECRET)"}, status=401)
+    
+    new_state = toggle_autorespond(OWNER_ID)
+    logger.info(f"API: автоответ владельца переключён на {new_state}")
+    msg = "Автоответ успешно включён" if new_state else "Автоответ успешно выключен"
+    return web.json_response({
+        "ok": True,
+        "autorespond": new_state,
+        "message": msg
+    })
 
 async def main():
     logger.info("Запуск бота-пульта...")
@@ -882,9 +1080,11 @@ async def main():
         except Exception as e:
             logger.error(f"Ошибка загрузки сессии для {uid_str}: {e}")
 
-    app = web.Application()
+    app = web.Application(middlewares=[cors_middleware])
     app.router.add_get("/", health_check)
     app.router.add_get("/healthz", health_check)
+    app.router.add_get("/api/status", api_status)
+    app.router.add_post("/api/autorespond/toggle", api_toggle_autorespond)
 
     runner = web.AppRunner(app)
     await runner.setup()
